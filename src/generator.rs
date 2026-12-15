@@ -251,76 +251,7 @@ pub trait BaseGenerator {
     /// # Errors
     ///  if the write fails
     unsafe fn write_str_simd(&mut self, string: &mut &[u8]) -> io::Result<()> {
-        use std::arch::aarch64::{
-            uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, veorq_u8, vgetq_lane_u16, vld1q_u8,
-            vorrq_u8, vpaddq_u8, vreinterpretq_u16_u8,
-        };
-        use std::mem;
-
-        #[inline]
-        unsafe fn bit_mask() -> uint8x16_t {
-            unsafe {
-                mem::transmute([
-                    0x01_u8, 0x02, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x4, 0x8, 0x10,
-                    0x20, 0x40, 0x80,
-                ])
-            }
-        }
-
-        #[inline]
-        unsafe fn neon_movemask(input: uint8x16_t) -> u16 {
-            unsafe {
-                let simd_input: uint8x16_t = vandq_u8(input, bit_mask());
-                let tmp: uint8x16_t = vpaddq_u8(simd_input, simd_input);
-                let tmp = vpaddq_u8(tmp, tmp);
-                let tmp = vpaddq_u8(tmp, tmp);
-
-                vgetq_lane_u16(vreinterpretq_u16_u8(tmp), 0)
-            }
-        }
-
-        let writer = self.get_writer();
-        // The case where we have a 16+ byte block
-        // we repeate the same logic as above but with
-        // only 16 bytes
-        let mut idx = 0;
-        unsafe {
-            let zero = vdupq_n_u8(0);
-            let lower_quote_range = vdupq_n_u8(0x1F);
-            let quote = vdupq_n_u8(b'"');
-            let backslash = vdupq_n_u8(b'\\');
-            while string.len() - idx > 16 {
-                // Load 16 bytes of data;
-                let data: uint8x16_t = vld1q_u8(string.as_ptr().add(idx));
-                // Test the data against being backslash and quote.
-                let bs_or_quote = vorrq_u8(vceqq_u8(data, backslash), vceqq_u8(data, quote));
-                // Now mask the data with the quote range (0x1F).
-                let in_quote_range = vandq_u8(data, lower_quote_range);
-                // then test of the data is unchanged. aka: xor it with the
-                // Any field that was inside the quote range it will be zero
-                // now.
-                let is_unchanged = veorq_u8(data, in_quote_range);
-                let in_range = vceqq_u8(is_unchanged, zero);
-                let quote_bits = neon_movemask(vorrq_u8(bs_or_quote, in_range));
-                if quote_bits == 0 {
-                    idx += 16;
-                } else {
-                    let quote_dist = quote_bits.trailing_zeros() as usize;
-                    stry!(writer.write_all(&string[0..idx + quote_dist]));
-                    let ch = string[idx + quote_dist];
-                    match ESCAPED[ch as usize] {
-                        b'u' => stry!(u_encode(writer, ch)),
-                        escape => stry!(writer.write_all(&[b'\\', escape])),
-                    }
-
-                    *string = &string[idx + quote_dist + 1..];
-                    idx = 0;
-                }
-            }
-        }
-        stry!(writer.write_all(&string[0..idx]));
-        *string = &string[idx..];
-        Ok(())
+        unsafe { write_str_simd_neon(self.get_writer(), string) }
     }
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -333,47 +264,37 @@ pub trait BaseGenerator {
     unsafe fn write_str_simd(&mut self, string: &mut &[u8]) -> io::Result<()> {
         let writer = self.get_writer();
         use std::arch::wasm32::{
-            u8x16_bitmask, u8x16_eq, u8x16_splat, v128, v128_and, v128_load, v128_or, v128_xor,
+            u8x16_bitmask, u8x16_eq, u8x16_lt, u8x16_splat, v128, v128_load, v128_or,
         };
 
-        // The case where we have a 16+ byte block
-        // we repeat the same logic as above but with
-        // only 16 bytes
+        let bytes = *string;
+        let len = bytes.len();
+        let mut run_start = 0;
         let mut idx = 0;
-        let zero = u8x16_splat(0);
-        let lower_quote_range = u8x16_splat(0x1F);
+        let ctrl_limit = u8x16_splat(0x20);
         let quote = u8x16_splat(b'"');
         let backslash = u8x16_splat(b'\\');
-        while string.len() - idx > 16 {
-            // Load 16 bytes of data;
-            let data = v128_load(string.as_ptr().add(idx).cast::<v128>());
-            // Test the data against being backslash and quote.
+        while idx + 16 <= len {
+            let data = unsafe { v128_load(bytes.as_ptr().add(idx).cast::<v128>()) };
             let bs_or_quote = v128_or(u8x16_eq(data, backslash), u8x16_eq(data, quote));
-            // Now mask the data with the quote range (0x1F).
-            let in_quote_range = v128_and(data, lower_quote_range);
-            // then test of the data is unchanged. aka: xor it with the
-            // Any field that was inside the quote range it will be zero
-            // now.
-            let is_unchanged = v128_xor(data, in_quote_range);
-            let in_range = u8x16_eq(is_unchanged, zero);
-            let quote_bits = u8x16_bitmask(v128_or(bs_or_quote, in_range));
-            if quote_bits == 0 {
-                idx += 16;
-            } else {
-                let quote_dist = quote_bits.trailing_zeros() as usize;
-                stry!(writer.write_all(&string[0..idx + quote_dist]));
-                let ch = string[idx + quote_dist];
-                match ESCAPED[ch as usize] {
-                    b'u' => stry!(u_encode(writer, ch)),
-                    escape => stry!(writer.write_all(&[b'\\', escape])),
+            let in_range = u8x16_lt(data, ctrl_limit);
+            let mut bits = u8x16_bitmask(v128_or(bs_or_quote, in_range));
+            while bits != 0 {
+                let dist = bits.trailing_zeros() as usize;
+                let pos = idx + dist;
+                if pos > run_start {
+                    stry!(writer.write_all(&bytes[run_start..pos]));
                 }
-
-                *string = &string[idx + quote_dist + 1..];
-                idx = 0;
+                stry!(write_escaped_byte(writer, bytes[pos]));
+                run_start = pos + 1;
+                bits &= bits - 1;
             }
+            idx += 16;
         }
-        stry!(writer.write_all(&string[0..idx]));
-        *string = &string[idx..];
+        if idx > run_start {
+            stry!(writer.write_all(&bytes[run_start..idx]));
+        }
+        *string = &bytes[idx..];
         Ok(())
     }
 }
@@ -428,25 +349,35 @@ where
     }
 }
 #[inline]
+fn write_escaped_byte<W: Write>(writer: &mut W, ch: u8) -> io::Result<()> {
+    match ESCAPED[ch as usize] {
+        b'u' => u_encode(writer, ch),
+        escape => writer.write_all(&[b'\\', escape]),
+    }
+}
+
+#[inline]
 fn write_string_container<W>(writer: &mut W, string: &[u8], mut start: usize) -> io::Result<()>
 where
     W: Write,
 {
-    stry!(writer.write_all(&string[..start]));
+    if start > 0 {
+        stry!(writer.write_all(&string[..start]));
+    }
 
     for (index, ch) in string.iter().enumerate().skip(start) {
-        let escape = ESCAPED[*ch as usize];
-        if escape > 0 {
-            stry!(writer.write_all(&string[start..index]));
-            if escape == b'u' {
-                stry!(u_encode(writer, *ch));
-            } else {
-                stry!(writer.write_all(&[b'\\', escape]));
+        if ESCAPED[*ch as usize] > 0 {
+            if index > start {
+                stry!(writer.write_all(&string[start..index]));
             }
+            stry!(write_escaped_byte(writer, *ch));
             start = index + 1;
         }
     }
-    writer.write_all(&string[start..])
+    if start < string.len() {
+        stry!(writer.write_all(&string[start..]));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -454,6 +385,9 @@ fn write_string_rust<W>(writer: &mut W, string: &mut &[u8]) -> io::Result<()>
 where
     W: Write,
 {
+    if string.is_empty() {
+        return Ok(());
+    }
     // Legacy code to handle the remainder of the code
     for (index, ch) in string.iter().enumerate() {
         if ESCAPED[*ch as usize] > 0 {
@@ -519,6 +453,137 @@ where
     Ok(())
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_escape_mask(
+    data: std::arch::aarch64::uint8x16_t,
+    backslash: std::arch::aarch64::uint8x16_t,
+    quote: std::arch::aarch64::uint8x16_t,
+    ctrl_limit: std::arch::aarch64::uint8x16_t,
+) -> std::arch::aarch64::uint8x16_t {
+    use std::arch::aarch64::{vceqq_u8, vcltq_u8, vorrq_u8};
+    unsafe {
+        let bs_or_quote = vorrq_u8(vceqq_u8(data, backslash), vceqq_u8(data, quote));
+        vorrq_u8(bs_or_quote, vcltq_u8(data, ctrl_limit))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn flush_neon_mask<W: Write>(
+    writer: &mut W,
+    bytes: &[u8],
+    run_start: &mut usize,
+    block_idx: usize,
+    mask: std::arch::aarch64::uint8x16_t,
+) -> io::Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        use std::arch::aarch64::{
+            vget_lane_u64, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let mut bits = unsafe {
+            vget_lane_u64(
+                vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(mask))),
+                0,
+            )
+        };
+        while bits != 0 {
+            let dist = (bits.trailing_zeros() >> 2) as usize;
+            let pos = block_idx + dist;
+            if pos > *run_start {
+                stry!(writer.write_all(&bytes[*run_start..pos]));
+            }
+            stry!(write_escaped_byte(writer, bytes[pos]));
+            *run_start = pos + 1;
+            bits &= !(0xF_u64 << (dist << 2));
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        use std::arch::aarch64::{
+            uint8x16_t, vandq_u8, vgetq_lane_u16, vpaddq_u8, vreinterpretq_u16_u8,
+        };
+        let bit_mask: uint8x16_t = unsafe {
+            std::mem::transmute([
+                0x01_u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10,
+                0x20, 0x40, 0x80,
+            ])
+        };
+        let mut bits = unsafe {
+            let simd_input = vandq_u8(mask, bit_mask);
+            let tmp = vpaddq_u8(simd_input, simd_input);
+            let tmp = vpaddq_u8(tmp, tmp);
+            let tmp = vpaddq_u8(tmp, tmp);
+            vgetq_lane_u16(vreinterpretq_u16_u8(tmp), 0)
+        };
+        while bits != 0 {
+            let dist = bits.trailing_zeros() as usize;
+            let pos = block_idx + dist;
+            if pos > *run_start {
+                stry!(writer.write_all(&bytes[*run_start..pos]));
+            }
+            stry!(write_escaped_byte(writer, bytes[pos]));
+            *run_start = pos + 1;
+            bits &= bits - 1;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn write_str_simd_neon<W: Write>(writer: &mut W, string: &mut &[u8]) -> io::Result<()> {
+    use std::arch::aarch64::{vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+
+    let bytes = *string;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut run_start = 0;
+    let mut idx = 0;
+    unsafe {
+        let ctrl_limit = vdupq_n_u8(0x20);
+        let quote = vdupq_n_u8(b'"');
+        let backslash = vdupq_n_u8(b'\\');
+
+        while idx + 64 <= len {
+            let m0 = neon_escape_mask(vld1q_u8(ptr.add(idx)), backslash, quote, ctrl_limit);
+            let m1 = neon_escape_mask(vld1q_u8(ptr.add(idx + 16)), backslash, quote, ctrl_limit);
+            let m2 = neon_escape_mask(vld1q_u8(ptr.add(idx + 32)), backslash, quote, ctrl_limit);
+            let m3 = neon_escape_mask(vld1q_u8(ptr.add(idx + 48)), backslash, quote, ctrl_limit);
+            let any = vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3));
+            if vmaxvq_u8(any) != 0 {
+                if vmaxvq_u8(m0) != 0 {
+                    stry!(flush_neon_mask(writer, bytes, &mut run_start, idx, m0));
+                }
+                if vmaxvq_u8(m1) != 0 {
+                    stry!(flush_neon_mask(writer, bytes, &mut run_start, idx + 16, m1));
+                }
+                if vmaxvq_u8(m2) != 0 {
+                    stry!(flush_neon_mask(writer, bytes, &mut run_start, idx + 32, m2));
+                }
+                if vmaxvq_u8(m3) != 0 {
+                    stry!(flush_neon_mask(writer, bytes, &mut run_start, idx + 48, m3));
+                }
+            }
+            idx += 64;
+        }
+
+        while idx + 16 <= len {
+            let mask = neon_escape_mask(vld1q_u8(ptr.add(idx)), backslash, quote, ctrl_limit);
+            if vmaxvq_u8(mask) != 0 {
+                stry!(flush_neon_mask(writer, bytes, &mut run_start, idx, mask));
+            }
+            idx += 16;
+        }
+    }
+    if idx > run_start {
+        stry!(writer.write_all(&bytes[run_start..idx]));
+    }
+    *string = &bytes[idx..];
+    Ok(())
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -533,58 +598,54 @@ where
 {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::{
-        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
-        _mm256_or_si256, _mm256_set1_epi8, _mm256_xor_si256,
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_movemask_epi8,
+        _mm256_or_si256, _mm256_set1_epi8,
     };
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::{
-        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
-        _mm256_or_si256, _mm256_set1_epi8, _mm256_xor_si256,
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_movemask_epi8,
+        _mm256_or_si256, _mm256_set1_epi8,
     };
 
     unsafe {
+        let bytes = *string;
+        let len = bytes.len();
+        let mut run_start = 0;
         let mut idx = 0;
-        let zero = _mm256_set1_epi8(0);
         let lower_quote_range = _mm256_set1_epi8(0x1F_i8);
         #[allow(clippy::cast_possible_wrap)] // it's a const, it's fine
         let quote = _mm256_set1_epi8(b'"' as i8);
         #[allow(clippy::cast_possible_wrap)] // it's a const, it's fine
         let backslash = _mm256_set1_epi8(b'\\' as i8);
-        while string.len() - idx >= 32 {
+        while idx + 32 <= len {
             // Load 32 bytes of data; _mm256_loadu_si256 does not require alignment
             #[allow(clippy::cast_ptr_alignment)]
-            let data: __m256i = _mm256_loadu_si256(string.as_ptr().add(idx).cast::<__m256i>());
-            // Test the data against being backslash and quote.
+            let data: __m256i = _mm256_loadu_si256(bytes.as_ptr().add(idx).cast::<__m256i>());
             let bs_or_quote = _mm256_or_si256(
                 _mm256_cmpeq_epi8(data, backslash),
                 _mm256_cmpeq_epi8(data, quote),
             );
-            // Now mask the data with the quote range (0x1F).
-            let in_quote_range = _mm256_and_si256(data, lower_quote_range);
-            // then test of the data is unchanged. aka: xor it with the
-            // Any field that was inside the quote range it will be zero
-            // now.
-            let is_unchanged = _mm256_xor_si256(data, in_quote_range);
-            let in_range = _mm256_cmpeq_epi8(is_unchanged, zero);
-            let quote_bits = _mm256_movemask_epi8(_mm256_or_si256(bs_or_quote, in_range));
-            if quote_bits == 0 {
-                idx += 32;
-            } else {
-                let quote_dist = quote_bits.trailing_zeros() as usize;
-                stry!(writer.write_all(string.get_unchecked(0..idx + quote_dist)));
-
-                let ch = string[idx + quote_dist];
-                match ESCAPED[ch as usize] {
-                    b'u' => stry!(u_encode(writer, ch)),
-                    escape => stry!(writer.write_all(&[b'\\', escape])),
+            // Unsigned `data <= 0x1F` via `max_epu8(data, 0x1F) == 0x1F`
+            let in_range =
+                _mm256_cmpeq_epi8(_mm256_max_epu8(data, lower_quote_range), lower_quote_range);
+            #[allow(clippy::cast_sign_loss)]
+            let mut bits = _mm256_movemask_epi8(_mm256_or_si256(bs_or_quote, in_range)) as u32;
+            while bits != 0 {
+                let dist = bits.trailing_zeros() as usize;
+                let pos = idx + dist;
+                if pos > run_start {
+                    stry!(writer.write_all(bytes.get_unchecked(run_start..pos)));
                 }
-
-                *string = string.get_unchecked(idx + quote_dist + 1..);
-                idx = 0;
+                stry!(write_escaped_byte(writer, *bytes.get_unchecked(pos)));
+                run_start = pos + 1;
+                bits &= bits - 1;
             }
+            idx += 32;
         }
-        stry!(writer.write_all(&string[0..idx]));
-        *string = string.get_unchecked(idx..);
+        if idx > run_start {
+            stry!(writer.write_all(bytes.get_unchecked(run_start..idx)));
+        }
+        *string = bytes.get_unchecked(idx..);
     }
 
     Ok(())
@@ -604,56 +665,51 @@ where
 {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::{
-        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set1_epi8, _mm_xor_si128,
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8,
     };
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set1_epi8, _mm_xor_si128,
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8,
     };
 
     unsafe {
+        let bytes = *string;
+        let len = bytes.len();
+        let mut run_start = 0;
         let mut idx = 0;
-        let zero = _mm_set1_epi8(0);
         let lower_quote_range = _mm_set1_epi8(0x1F_i8);
         #[allow(clippy::cast_possible_wrap)] // it's a const, it's fine
         let quote = _mm_set1_epi8(b'"' as i8);
         #[allow(clippy::cast_possible_wrap)] // it's a const, it's fine
         let backslash = _mm_set1_epi8(b'\\' as i8);
-        while string.len() - idx > 16 {
+        while idx + 16 <= len {
             // Load 16 bytes of data; _mm_loadu_si128 does not require alignment
             #[allow(clippy::cast_ptr_alignment)]
-            let data: __m128i = _mm_loadu_si128(string.as_ptr().add(idx).cast::<__m128i>());
-            // Test the data against being backslash and quote.
+            let data: __m128i = _mm_loadu_si128(bytes.as_ptr().add(idx).cast::<__m128i>());
             let bs_or_quote =
                 _mm_or_si128(_mm_cmpeq_epi8(data, backslash), _mm_cmpeq_epi8(data, quote));
-            // Now mask the data with the quote range (0x1F).
-            let in_quote_range = _mm_and_si128(data, lower_quote_range);
-            // then test of the data is unchanged. aka: xor it with the
-            // Any field that was inside the quote range it will be zero
-            // now.
-            let is_unchanged = _mm_xor_si128(data, in_quote_range);
-            let in_range = _mm_cmpeq_epi8(is_unchanged, zero);
-            let quote_bits = _mm_movemask_epi8(_mm_or_si128(bs_or_quote, in_range));
-            if quote_bits == 0 {
-                idx += 16;
-            } else {
-                let quote_dist = quote_bits.trailing_zeros() as usize;
-                stry!(writer.write_all(&string[0..idx + quote_dist]));
-
-                let ch = string[idx + quote_dist];
-                match ESCAPED[ch as usize] {
-                    b'u' => stry!(u_encode(writer, ch)),
-                    escape => stry!(writer.write_all(&[b'\\', escape])),
+            // Unsigned `data <= 0x1F` via `max_epu8(data, 0x1F) == 0x1F`
+            let in_range = _mm_cmpeq_epi8(_mm_max_epu8(data, lower_quote_range), lower_quote_range);
+            #[allow(clippy::cast_sign_loss)]
+            let mut bits = _mm_movemask_epi8(_mm_or_si128(bs_or_quote, in_range)) as u32;
+            while bits != 0 {
+                let dist = bits.trailing_zeros() as usize;
+                let pos = idx + dist;
+                if pos > run_start {
+                    stry!(writer.write_all(bytes.get_unchecked(run_start..pos)));
                 }
-
-                *string = &string[idx + quote_dist + 1..];
-                idx = 0;
+                stry!(write_escaped_byte(writer, *bytes.get_unchecked(pos)));
+                run_start = pos + 1;
+                bits &= bits - 1;
             }
+            idx += 16;
         }
-        stry!(writer.write_all(&string[0..idx]));
-        *string = &string[idx..];
+        if idx > run_start {
+            stry!(writer.write_all(bytes.get_unchecked(run_start..idx)));
+        }
+        *string = bytes.get_unchecked(idx..);
     }
 
     Ok(())
@@ -931,5 +987,76 @@ mod tests {
             g.write_float(f).expect("failed to write float");
             assert_eq!(g.consume(), "null", "{f}");
         }
+    }
+
+    fn write_string_reference(input: &str) -> String {
+        let mut writer = Vec::with_capacity(input.len() + 2);
+        writer.push(b'"');
+        let mut bytes = input.as_bytes();
+        super::write_string_rust(&mut writer, &mut bytes).expect("reference write failed");
+        writer.push(b'"');
+        String::from_utf8(writer).expect("valid utf-8")
+    }
+
+    #[test]
+    fn test_write_string_simd_boundaries_and_escapes() {
+        use super::{BaseGenerator, DumpGenerator, WriterGenerator};
+
+        let boundary_lens = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 256];
+        for len in boundary_lens {
+            let clean = "a".repeat(len);
+            let expected = write_string_reference(&clean);
+
+            let mut dump = DumpGenerator::new();
+            dump.write_string(&clean).expect("dump write failed");
+            assert_eq!(dump.consume(), expected, "clean len={len}");
+
+            let mut buf = Vec::new();
+            let mut wgen = WriterGenerator::new(&mut buf);
+            wgen.write_string(&clean).expect("writer write failed");
+            assert_eq!(
+                String::from_utf8(buf).expect("valid utf-8"),
+                expected,
+                "writer clean len={len}"
+            );
+        }
+
+        // Test an escape at every byte offset across 0..=140 bytes (covering 16B, 32B, 64B blocks).
+        for total in [16usize, 32, 64, 80, 135] {
+            for pos in 0..total {
+                for ch in ['"', '\\', '\n', '\r', '\t', '\x00', '\x1f'] {
+                    let mut s = "x".repeat(total);
+                    s.replace_range(pos..=pos, &ch.to_string());
+                    let expected = write_string_reference(&s);
+                    let mut dump = DumpGenerator::new();
+                    dump.write_string(&s).expect("dump write failed");
+                    assert_eq!(
+                        dump.consume(),
+                        expected,
+                        "total={total} pos={pos} ch={ch:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_write_string_simd_all_control_and_utf8_bytes() {
+        use super::{BaseGenerator, DumpGenerator};
+
+        // Every control char 0x00..=0x1F, space 0x20, DEL 0x7F, quotes, backslashes, and high-bit UTF-8.
+        let mut input = String::new();
+        for b in 0u8..=0x7F {
+            input.push(b as char);
+        }
+        input.push_str("héllo 世界 🚀 — 0x80..0xFF bytes must stay unescaped ");
+        input.push_str(&"\"\\\n\r\t\x00\x08\x0c\x1f".repeat(16));
+        input.push_str(&"clean_run_".repeat(32));
+        input.push_str("tail\"end\\");
+
+        let expected = write_string_reference(&input);
+        let mut dump = DumpGenerator::new();
+        dump.write_string(&input).expect("dump write failed");
+        assert_eq!(dump.consume(), expected);
     }
 }
